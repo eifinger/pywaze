@@ -41,6 +41,8 @@ repos:
         language: system
         types: [python]
         entry: uv run mypy
+        # Use protoc's .pyi instead of checking its dynamically populated module.
+        exclude: ^src/pywaze/_rt_pb2\.py$
         require_serial: true
       - id: yamllint
         name: 🎗  Check YAML files with yamllint

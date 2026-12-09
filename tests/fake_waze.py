@@ -7,7 +7,6 @@ from typing import Any
 from curl_cffi.requests import Response as CurlResponse
 
 ROUTING_URL = "https://routing-livemap-row.waze.com/RoutingManager/routingRequest"
-AUTOCOMPLETE_URL = "https://gapi.waze.com/autocomplete/q"
 
 
 def make_response(
