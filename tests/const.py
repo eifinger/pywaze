@@ -1,28 +1,5 @@
 """Test constants."""
 
-ADDRESS_TO_COORDS_RESPONSE_MAINZ = [
-    "kaiserstraße 30 55116 mainz, germany",
-    [
-        [
-            "Kaiserstraße, Mainz, Rheinland-Pfalz",
-            0,
-            [],
-            {"x": 8.267149925231934, "y": 50.007301330566406},
-        ]
-    ],
-]
-ADDRESS_TO_COORDS_RESPONSE_WIESBADEN = [
-    "luisenstraße 30 65185 wiesbaden, germany",
-    [
-        [
-            "Luisenstraße 30, Wiesbaden, Hessen",
-            0,
-            [],
-            {"x": 8.240204811096191, "y": 50.07912063598633},
-        ]
-    ],
-]
-
 GET_ROUTE_RESPONSE_ADDRESSES = {
     "response": {
         "results": [

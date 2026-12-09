@@ -11,6 +11,9 @@ from curl_cffi.requests import AsyncSession, RequestsError
 from curl_cffi.requests import Response as CurlResponse
 from curl_cffi.requests.exceptions import Timeout as CurlTimeout
 
+from .errors import WRCError, WRCTimeoutError
+from .search_client import WazeSearchClient
+
 logger = logging.getLogger(__name__)
 
 
@@ -40,14 +43,6 @@ class CalcRoutesResponse:
     street_names: list[str]
 
 
-class WRCError(Exception):
-    """Waze Route Calculator Error."""
-
-
-class WRCTimeoutError(WRCError):
-    """Waze Route Calculator Timeout Error."""
-
-
 class WazeRouteCalculator:
     """Calculate actual route time and distance with Waze API."""
 
@@ -63,14 +58,6 @@ class WazeRouteCalculator:
         "IL": {"lat": 31.768, "lon": 35.214},
         "AU": {"lat": -35.281, "lon": 149.128},
     }
-    AUTOCOMPLETE_URL = "https://gapi.waze.com/autocomplete/q"
-    AUTOCOMPLETE_ENVIRONMENTS = {
-        "US": "NA",
-        "NA": "NA",
-        "EU": "ROW",
-        "IL": "IL",
-        "AU": "ROW",
-    }
     ROUTING_SERVERS = {
         "US": "https://routing-livemap-am.waze.com/RoutingManager/routingRequest",
         "NA": "https://routing-livemap-am.waze.com/RoutingManager/routingRequest",
@@ -82,22 +69,28 @@ class WazeRouteCalculator:
         r"^([-+]?)([\d]{1,2})(((\.)(\d+)(,)))(\s*)(([-+]?)([\d]{1,3})((\.)(\d+))?)$"
     )
 
-    # "Venue, 123 Street, City, ST ..." -> drop everything up to the street address.
-    # US-style addresses only (two-letter state code).
-    VENUE_PREFIX_MATCH = re.compile(
-        r"^.*,\s*(?=[0-9]+\s+[^,]+,\s*[^,]+,\s*[A-Z]{2}(?:[\s,]|$))"
-    )
-
     def __init__(
         self,
         region="EU",
         client: httpx.AsyncClient | None = None,
         timeout: int = 60,
+        *,
+        search_client: WazeSearchClient | None = None,
     ):
+        if (
+            search_client is not None
+            and search_client.cluster != WazeSearchClient.CLUSTERS[region]
+        ):
+            raise ValueError(
+                "Calculator and search client must use the same Waze region"
+            )
+        self._search_client = search_client
+        self._owns_search_client = search_client is None
+        self._search_closed = False
         if client is not None:
             warnings.warn(
-                "The client argument is deprecated and ignored: requests are made "
-                "with a fresh browser-impersonating curl_cffi session.",
+                "The client argument is deprecated and ignored: routing uses fresh "
+                "curl_cffi sessions. Use search_client= to share address lookup state.",
                 DeprecationWarning,
                 stacklevel=2,
             )
@@ -157,50 +150,18 @@ class WazeRouteCalculator:
         address: str,
         base_coords: BaseCoords | None = None,
     ) -> Coords:
-        """Convert address to coordinates using Waze's mobile autocomplete API."""
+        """Return coordinates from Waze's first usable RT search result."""
 
+        if self._search_closed:
+            raise WRCError("Waze search client is closed")
         base_coords = base_coords or self.BASE_COORDS[self.region]
-        # Autocomplete often finds nothing for "Venue name, street address" strings.
-        query = self.VENUE_PREFIX_MATCH.sub("", address).strip() or address
-        try:
-            response = await self._get(
-                self.AUTOCOMPLETE_URL,
-                params={
-                    "q": query,
-                    "e": self.AUTOCOMPLETE_ENVIRONMENTS[self.region],
-                    # The mobile client ID works without the website's reCAPTCHA.
-                    "c": "wd",
-                    "exp": "8",
-                    "gxy": "1",
-                    "sll": f"{base_coords['lat']},{base_coords['lon']}",
-                    "lang": "en",
-                },
-            )
-        except CurlTimeout as e:
-            raise WRCTimeoutError(f"Timeout getting coords for {address}") from e
-        except RequestsError as e:
-            raise WRCError(f"Error getting coords for {address}") from e
-        payload = self._check_response(response)
-        if (
-            not isinstance(payload, list)
-            or len(payload) < 2
-            or not isinstance(payload[1], list)
-        ):
-            raise WRCError("Invalid autocomplete response")
-        try:
-            for suggestion in payload[1]:
-                if len(suggestion) < 4 or suggestion[3] is None:
-                    continue
-                place = suggestion[3]
-                if place.get("v", "").startswith("advertisement.poi-"):
-                    continue
-                lat, lon = place.get("y"), place.get("x")
-                if lat is not None and lon is not None:
-                    # Autocomplete supplies coordinates but no endpoint bounds.
-                    return {"lat": float(lat), "lon": float(lon), "bounds": {}}
-        except (AttributeError, KeyError, TypeError, ValueError) as e:
-            raise WRCError("Invalid autocomplete response") from e
-        raise WRCError(f"Cannot get coords for {address}")
+        if self._search_client is None:
+            self._search_client = WazeSearchClient(self.region, timeout=self.timeout)
+        lat, lon = await self._search_client.search(
+            address, base_coords=(base_coords["lat"], base_coords["lon"])
+        )
+        # RT search supplies coordinates but no endpoint bounds.
+        return {"lat": lat, "lon": lon, "bounds": {}}
 
     async def get_routes(
         self,
@@ -398,7 +359,11 @@ class WazeRouteCalculator:
         return result
 
     async def close(self) -> None:
-        """Kept for backwards compatibility: there is no long-lived client to close."""
+        """Prevent further owned lookups, but leave a borrowed search client usable."""
+        if self._owns_search_client:
+            self._search_closed = True
+            if self._search_client is not None:
+                await self._search_client.close()
 
     async def __aenter__(self) -> "WazeRouteCalculator":
         """Support asynchronous context manager protocol."""

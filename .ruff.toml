@@ -2,6 +2,10 @@
 
 target-version = "py311"
 
+# Keep compiler-generated protobuf files reproducible.
+extend-exclude = ["src/pywaze/_rt_pb2.py", "src/pywaze/_rt_pb2.pyi"]
+force-exclude = true
+
 select = [
     "B007", # Loop control variable {name} not used within loop body
     "B014", # Exception handler with duplicate exception

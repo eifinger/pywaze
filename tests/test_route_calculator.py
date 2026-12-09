@@ -8,13 +8,13 @@ from httpx import AsyncClient
 import pytest
 from pywaze import route_calculator
 from tests.const import (
-    ADDRESS_TO_COORDS_RESPONSE_WIESBADEN,
     EMPTY_ROUTE_NAME_RESPONSE,
     GET_ROUTE_RESPONSE_ADDRESSES,
     GET_ROUTE_RESPONSE_COORDS,
     GET_ALL_ROUTES_RESPONSE,
 )
-from tests.fake_waze import AUTOCOMPLETE_URL, ROUTING_URL, FakeWaze
+from tests.fake_rt import FakeRT
+from tests.fake_waze import ROUTING_URL, FakeWaze
 
 
 @pytest.mark.parametrize(
@@ -228,9 +228,7 @@ from tests.fake_waze import AUTOCOMPLETE_URL, ROUTING_URL, FakeWaze
         ),
     ),
 )
-@pytest.mark.usefixtures(
-    "get_route_mock", "wiesbaden_to_coords_mock", "mainz_to_coords_mock"
-)
+@pytest.mark.usefixtures("get_route_mock", "rt_server")
 async def test_calc_route_info(
     start: str,
     end: str,
@@ -259,14 +257,11 @@ SEGMENT_ROUTE = {
 ROUTE_RESULT = route_calculator.CalcRoutesResponse(1.0, 1.0, "", [])
 
 
-async def test_calc_routes_uses_custom_base_coords_for_address_lookup(waze: FakeWaze):
+async def test_calc_routes_uses_custom_base_coords_for_address_lookup(
+    waze: FakeWaze, rt_server: FakeRT
+):
     """Use explicitly provided base coordinates for address resolving."""
     waze.add(ROUTING_URL, json=SEGMENT_ROUTE)
-    lookup = waze.add(
-        AUTOCOMPLETE_URL,
-        params={"q": "Luisenstraße 30 65185 Wiesbaden, Germany"},
-        json=ADDRESS_TO_COORDS_RESPONSE_WIESBADEN,
-    )
 
     async with route_calculator.WazeRouteCalculator() as client:
         await client.calc_routes(
@@ -275,7 +270,8 @@ async def test_calc_routes_uses_custom_base_coords_for_address_lookup(waze: Fake
             base_coords=(48.137154, 11.576124),
         )
 
-    assert lookup.calls[-1].params["sll"] == "48.137154,11.576124"
+    point = rt_server.searches[-1].search_area.coordinate
+    assert (point.lat_times_1000000, point.lon_times_1000000) == (48137154, 11576124)
 
 
 @pytest.mark.parametrize(
@@ -301,61 +297,46 @@ async def test_calc_routes_uses_other_endpoint_coords_as_base_when_missing(
     expected_lat: float,
     expected_lon: float,
     waze: FakeWaze,
+    rt_server: FakeRT,
 ):
     """Use coordinate endpoint as base coords when only one side is an address."""
     waze.add(ROUTING_URL, json=SEGMENT_ROUTE)
-    lookup = waze.add(
-        AUTOCOMPLETE_URL,
-        params={"q": "Luisenstraße 30 65185 Wiesbaden, Germany"},
-        json=ADDRESS_TO_COORDS_RESPONSE_WIESBADEN,
-    )
 
     async with route_calculator.WazeRouteCalculator() as client:
         await client.calc_routes(start, end)
 
-    assert lookup.calls[-1].params["sll"] == f"{expected_lat},{expected_lon}"
-
-
-@pytest.mark.parametrize("lookup", (False, True), ids=("routing", "address"))
-async def test_every_request_uses_a_fresh_impersonating_session(
-    lookup: bool, waze: FakeWaze
-):
-    """Never reuse a session: Waze blocks idle curl sessions and HTTPX fingerprints."""
-    url = AUTOCOMPLETE_URL if lookup else ROUTING_URL
-    route = waze.add(
-        url, json=ADDRESS_TO_COORDS_RESPONSE_WIESBADEN if lookup else SEGMENT_ROUTE
+    point = rt_server.searches[-1].search_area.coordinate
+    assert (point.lat_times_1000000, point.lon_times_1000000) == (
+        round(expected_lat * 1_000_000),
+        round(expected_lon * 1_000_000),
     )
+
+
+async def test_every_route_request_uses_a_fresh_impersonating_session(
+    waze: FakeWaze, rt_server: FakeRT
+):
+    """Keep routing unchanged and never initialize RT for coordinate-only requests."""
+    route = waze.add(ROUTING_URL, json=SEGMENT_ROUTE)
 
     async with route_calculator.WazeRouteCalculator(timeout=23) as client:
         assert not waze.sessions
         for expected_sessions in (1, 2):
-            if lookup:
-                coords = await client.address_to_coords(
-                    "Wiesbaden", base_coords={"lat": 48.1, "lon": 11.6}
-                )
-                assert coords == {
-                    "lat": 50.07912063598633,
-                    "lon": 8.240204811096191,
-                    "bounds": {},
-                }
-                assert route.calls[-1].params["sll"] == "48.1,11.6"
-            else:
-                routes = await client.calc_routes("50.0033,8.2623", "50.0841,8.2478")
-                assert routes == [ROUTE_RESULT]
+            routes = await client.calc_routes("50.0033,8.2623", "50.0841,8.2478")
+            assert routes == [ROUTE_RESULT]
             assert len(waze.sessions) == expected_sessions
 
+    assert not rt_server.clients
     assert len({id(session) for session in waze.sessions}) == 2
     for session in waze.sessions:
         assert session.kwargs == {"impersonate": "chrome"}
         assert session.exit_args == [(None, None, None)]
     assert route.call_count == 2
     for call in route.calls:
-        assert call.url == url
+        assert call.url == ROUTING_URL
         assert call.headers == client.HEADERS
         assert call.timeout == 23
 
 
-@pytest.mark.parametrize("lookup", (False, True), ids=("routing", "address"))
 @pytest.mark.parametrize(
     ("failure", "expected_error", "message"),
     (
@@ -368,37 +349,28 @@ async def test_every_request_uses_a_fresh_impersonating_session(
     ),
 )
 async def test_request_failures_close_session_and_map_to_public_errors(
-    lookup: bool, failure: Exception, expected_error, message: str, waze: FakeWaze
+    failure: Exception, expected_error, message: str, waze: FakeWaze
 ):
     """Map curl_cffi failures to public errors and exit the session immediately."""
-    waze.add(AUTOCOMPLETE_URL if lookup else ROUTING_URL, error=failure)
+    waze.add(ROUTING_URL, error=failure)
 
     async with route_calculator.WazeRouteCalculator() as client:
         with pytest.raises(expected_error, match=message) as exc_info:
-            if lookup:
-                await client.address_to_coords("Wiesbaden")
-            else:
-                await client.calc_routes("50.0033,8.2623", "50.0841,8.2478")
+            await client.calc_routes("50.0033,8.2623", "50.0841,8.2478")
 
     assert exc_info.value.__cause__ is failure
     (session,) = waze.sessions
     assert session.exit_args[0][1] is failure
 
 
-@pytest.mark.parametrize("lookup", (False, True), ids=("routing", "address"))
 @pytest.mark.parametrize("status", (403, 500))
-async def test_http_errors_are_not_retried(lookup: bool, status: int, waze: FakeWaze):
+async def test_http_errors_are_not_retried(status: int, waze: FakeWaze):
     """Surface HTTP errors, including 403, from the single request made."""
-    route = waze.add(
-        AUTOCOMPLETE_URL if lookup else ROUTING_URL, status=status, text="blocked"
-    )
+    route = waze.add(ROUTING_URL, status=status, text="blocked")
 
     async with route_calculator.WazeRouteCalculator() as client:
         with pytest.raises(route_calculator.WRCError, match="blocked"):
-            if lookup:
-                await client.address_to_coords("Wiesbaden")
-            else:
-                await client.calc_routes("50.0033,8.2623", "50.0841,8.2478")
+            await client.calc_routes("50.0033,8.2623", "50.0841,8.2478")
 
     assert route.call_count == 1
     assert len(waze.sessions) == 1
@@ -547,61 +519,3 @@ async def test_stop_at_bounds_works_without_geometries():
         segments, bounds, {}, stop_at_bounds=True
     )
     assert (duration, distance) == (2.0, 2.0)
-
-
-@pytest.mark.parametrize(
-    ("address", "expected"),
-    (
-        (
-            "Costco Wholesale, 1600 Montague Expy, San Jose, CA 95131",
-            "1600 Montague Expy, San Jose, CA 95131",
-        ),
-        (
-            "Milpitas Public Library, 160 N Main St, Milpitas, CA 95035, USA",
-            "160 N Main St, Milpitas, CA 95035, USA",
-        ),
-        (
-            "Tilly's, Great Mall of the Bay Area, 447 Great Mall Dr, Milpitas, CA 95035",
-            "447 Great Mall Dr, Milpitas, CA 95035",
-        ),
-        ("Home, 123 Main St, Milpitas, CA", "123 Main St, Milpitas, CA"),
-        # Nothing to strip.
-        ("1600 Montague Expy, San Jose, CA 95131", None),
-        ("Costco, San Jose", None),
-        ("Googleplex", None),
-        ("Luisenstraße 30 65185 Wiesbaden, Germany", None),
-        ("Kaiserstraße 30, 55116 Mainz, Germany", None),
-        ("10 Downing Street, London SW1A 2AA, UK", None),
-        ("Empire State Building, New York", None),
-        ("50.0033,8.2623", None),
-    ),
-)
-def test_venue_prefix_match(address: str, expected: str | None):
-    """Only a leading venue name before a US-style street address is stripped."""
-    stripped = route_calculator.WazeRouteCalculator.VENUE_PREFIX_MATCH.sub(
-        "", address
-    ).strip()
-    assert stripped == (expected or address)
-
-
-@pytest.mark.parametrize(
-    ("address", "expected_query"),
-    (
-        (
-            "Costco Wholesale, 1600 Montague Expy, San Jose, CA 95131",
-            "1600 Montague Expy, San Jose, CA 95131",
-        ),
-        ("Luisenstraße 30 65185 Wiesbaden, Germany", None),
-    ),
-)
-async def test_address_to_coords_strips_venue_prefix(
-    address: str, expected_query: str | None, waze: FakeWaze
-):
-    """Send a single autocomplete request using the stripped address."""
-    lookup = waze.add(AUTOCOMPLETE_URL, json=ADDRESS_TO_COORDS_RESPONSE_WIESBADEN)
-
-    async with route_calculator.WazeRouteCalculator() as client:
-        await client.address_to_coords(address)
-
-    assert lookup.call_count == 1
-    assert lookup.calls[-1].params["q"] == (expected_query or address)

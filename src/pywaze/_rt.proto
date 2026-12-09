@@ -1,0 +1,96 @@
+// Minimal wire-compatible subset of Waze Android's RT search protocol.
+// Regenerate with grpcio-tools==1.76.0:
+// python -m grpc_tools.protoc -Isrc --python_out=src --pyi_out=src src/pywaze/_rt.proto
+syntax = "proto2";
+package pywaze.rt;
+
+message Batch {
+  repeated Element element = 1001;
+}
+message Element {
+  optional string old_command = 2001;
+  optional Error error = 2003;
+  optional ClientInfo client_info = 2184;
+  optional Register register = 2219;
+  optional RegisterSuccessful register_successful = 2220;
+  optional LoginRequest login_request = 2744;
+  optional LoginResponse login_response = 2745;
+  optional SearchRequest search_v2_request = 2741;
+  optional SearchResponse search_v2_response = 2742;
+}
+message Error {
+  optional int32 code = 10101;
+  optional string internal_code = 10103;
+  optional string errorCode = 10107;
+}
+message ClientInfo {
+  optional int32 protocol = 1;
+  optional string client_version = 3;
+  optional Coordinate last_position = 4;
+  optional bool return_text = 14;
+  optional string locale = 16;
+  optional string installation_id = 17;
+  optional int32 device_type = 18;
+  optional int32 app_type = 19;
+  optional string os_language_id = 25;
+  optional string session_uuid = 26;
+  optional int64 current_time_millis = 28;
+}
+message Coordinate {
+  optional int32 lon_times_1000000 = 101;
+  optional int32 lat_times_1000000 = 102;
+}
+message Register {}
+message RegisterSuccessful {
+  optional string username = 1;
+  optional string password = 2;
+}
+message PasswordCredential {
+  optional string username = 1;
+  optional string password = 2;
+}
+message LoginRequest {
+  optional PasswordCredential password_credential = 1;
+  optional int32 reason = 3;
+  optional bool logout_other_devices = 4;
+  repeated int32 excluded_login_responses = 5;
+}
+message LoginResponse {
+  optional LoginSuccess login_success = 1;
+  optional LoginError login_error = 2;
+}
+message LoginSuccess {
+  optional int64 server_session_id = 1;
+  optional string secret_key = 3;
+}
+message LoginError {
+  optional int32 error_type = 2;
+}
+message UID {
+  optional int64 id = 1;
+  optional string secret_key = 2;
+}
+message SearchRequest {
+  optional SearchArea search_area = 1;
+  repeated SearchFilter search_filters = 2;
+  optional int32 page_size = 5;
+}
+message SearchArea {
+  optional Coordinate coordinate = 2;
+}
+message SearchFilter {
+  optional string query = 1;
+}
+message SearchResponse {
+  repeated SearchResult result = 1;
+}
+message SearchResult {
+  optional Venue venue = 1;
+}
+message Venue {
+  optional VenueCoordinate location = 109;
+}
+message VenueCoordinate {
+  required double x = 300;
+  required double y = 301;
+}

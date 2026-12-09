@@ -1,15 +1,36 @@
 """Opt-in, reproducible checks against real routing and geocoding services."""
 
+import json
 import os
+from pathlib import Path
 
 import pytest
 
 from pywaze.route_calculator import WazeRouteCalculator
+from pywaze.search_client import WazeIdentity, WazeSearchClient
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("PYWAZE_LIVE_TESTS") != "1",
     reason="Set PYWAZE_LIVE_TESTS=1 to contact Waze",
 )
+
+
+@pytest.fixture
+def live_identity() -> WazeIdentity:
+    """Require saved credentials so live tests never create anonymous accounts."""
+    path = os.environ.get("PYWAZE_IDENTITY_FILE")
+    if not path:
+        pytest.skip("Set PYWAZE_IDENTITY_FILE to a saved WazeIdentity JSON file")
+    identity: WazeIdentity = json.loads(Path(path).read_text())
+    assert identity.get("username") and identity.get("password")
+    return identity
+
+
+def live_search(region: str, identity: WazeIdentity) -> WazeSearchClient:
+    """Skip regions not covered by the supplied identity."""
+    if identity["cluster"] != WazeSearchClient.CLUSTERS[region]:
+        pytest.skip("Saved identity belongs to a different Waze cluster")
+    return WazeSearchClient(region=region, identity=identity)
 
 
 @pytest.mark.parametrize(
@@ -51,10 +72,17 @@ pytestmark = pytest.mark.skipif(
     ),
 )
 async def test_live_coordinate_address_and_mixed_routes(
-    region: str, start: str, end: str, addresses: tuple[str, str]
+    region: str,
+    start: str,
+    end: str,
+    addresses: tuple[str, str],
+    live_identity: WazeIdentity,
 ):
-    """Exercise the unchanged API in every region."""
-    async with WazeRouteCalculator(region) as client:
+    """Exercise coordinate, address, and mixed routes without registering accounts."""
+    async with (
+        live_search(region, live_identity) as search,
+        WazeRouteCalculator(region, search_client=search) as client,
+    ):
         bias_lat, bias_lon = map(float, start.split(","))
         for address, reference in zip(addresses, (start, end), strict=True):
             coords = await client.address_to_coords(
@@ -77,9 +105,12 @@ async def test_live_coordinate_address_and_mixed_routes(
                 assert route.street_names
 
 
-async def test_live_nondefault_options():
+async def test_live_nondefault_options(live_identity: WazeIdentity):
     """Retain segment-based calculations and routing options rather than web totals."""
-    async with WazeRouteCalculator() as client:
+    async with (
+        live_search("EU", live_identity) as search,
+        WazeRouteCalculator(search_client=search) as client,
+    ):
         routes = await client.calc_routes(
             "Kaiserstraße 30 55116 Mainz, Germany",
             "Luisenstraße 30 65185 Wiesbaden, Germany",
